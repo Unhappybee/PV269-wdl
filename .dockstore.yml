@@ -1,0 +1,7 @@
+version: 1.2
+
+workflows:
+  - name: hello-world-Nadzeya
+    subclass: WDL
+    publish: true
+    primaryDescriptorPath: /hello-world/helloGoodby.wdl
