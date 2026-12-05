@@ -5,3 +5,11 @@ workflows:
     subclass: WDL
     publish: true
     primaryDescriptorPath: /hello-world/helloGoodby.wdl
+  - name: orient-fasta-slow-Nadzeya
+    subclass: WDL
+    publish: true
+    primaryDescriptorPath: /orient-fasta/orient_slow.wdl
+  - name: orient-fasta-fast-Nadzeya
+    subclass: WDL
+    publish: true
+    primaryDescriptorPath: /orient-fasta/orient_fast.wdl
