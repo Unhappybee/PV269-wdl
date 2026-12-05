@@ -25,7 +25,7 @@ workflow OrientAssemblySlow {
 
     String docker_image = "staphb/minimap2:2.28"
     Int threads = 8
-    Int mem_gb = 32
+    Int mem_gb = 48
     Int index_mem_gb = 32
   }
 
@@ -113,7 +113,8 @@ task PrepareReference {
   }
 }
 
-## Per sequence: align, decide, reverse-complement if the minus strand wins, check, write.
+## Per sequence: decide, reverse-complement if the minus strand wins, check, write.
+## All sequences are aligned in one minimap2 call, so the index is loaded once.
 task OrientSequences {
   input {
     File fasta
@@ -145,27 +146,34 @@ task OrientSequences {
       exit 1
     fi
 
-    # PAF -> best_ref, plus, minus, orientation, flag
+    # PAF -> per aligned sequence: name, best_ref, plus, minus, orientation, flag
     decide() {
       awk -F'\t' -v mq=~{min_mapq} -v mb=~{min_block} -v mf=~{mixed_frac} '
-        NF >= 12 && $12 + 0 >= mq && $11 + 0 >= mb { m[$6 SUBSEP $5] += $10; tot[$6] += $10 }
+        NF >= 12 && $12 + 0 >= mq && $11 + 0 >= mb { m[$1 SUBSEP $6 SUBSEP $5] += $10; tot[$1 SUBSEP $6] += $10 }
         END {
-          best = ""
-          for (t in tot)
-            if (best == "" || tot[t] > tot[best] || (tot[t] == tot[best] && t < best)) best = t
-          if (best == "") { print ".\t0\t0\t.\tunaligned"; exit }
-          p = m[best SUBSEP "+"] + 0; q = m[best SUBSEP "-"] + 0
-          lo = (p < q) ? p : q
-          printf "%s\t%.0f\t%.0f\t%s\t%s\n", best, p, q, (q > p ? "-" : "+"), \
-                 ((p + q > 0 && lo / (p + q) > mf) ? "mixed" : "ok")
+          for (k in tot) {
+            split(k, a, SUBSEP); q = a[1]; r = a[2]
+            if (!(q in best) || tot[k] > top[q] || (tot[k] == top[q] && r < best[q])) { best[q] = r; top[q] = tot[k] }
+          }
+          for (q in best) {
+            p = m[q SUBSEP best[q] SUBSEP "+"] + 0; n = m[q SUBSEP best[q] SUBSEP "-"] + 0
+            lo = (p < n) ? p : n
+            printf "%s\t%s\t%.0f\t%.0f\t%s\t%s\n", q, best[q], p, n, (n > p ? "-" : "+"), \
+                   ((p + n > 0 && lo / (p + n) > mf) ? "mixed" : "ok")
+          }
         }' "$1"
     }
+
+    # align everything in one call (index loaded once; threads work on different sequences)
+    gzip -cdf "~{fasta}" | minimap2 -x ~{preset} -t ~{threads} ~{minimap2_args} "~{ref_index}" - > all.paf
+    decide all.paf > decisions.tsv
 
     FROM='ACGTRYKMBDHVacgtrykmbdhv'
     TO='TGCAYRMKVHDBtgcayrmkvhdb'      # S, W, N are their own complement
 
-    printf 'seq\tlength\tbest_ref\tplus_matches\tminus_matches\torientation\tflag\taction\tcheck\n' > orientation.tsv
+    printf 'seq\tlength\tbest_ref\tplus_matches\tminus_matches\torientation\tflag\taction\tcheck\n' > rows.tsv
     : > oriented.fa
+    : > flipped_all.fa
     : > input_lengths.tsv
 
     # one sequence after another
@@ -177,13 +185,12 @@ task OrientSequences {
       if [ "$len" -lt ~{min_block} ]; then
         res=$(printf '.\t0\t0\t.\ttoo_short')       # too short to align
       else
-        minimap2 -x ~{preset} -t ~{threads} ~{minimap2_args} "~{ref_index}" "$f" > one.paf
-        res=$(decide one.paf)
+        res=$(awk -F'\t' -v q="$name" '$1 == q { print substr($0, length(q) + 2); found = 1; exit }
+                                       END { if (!found) print ".\t0\t0\t.\tunaligned" }' decisions.tsv)
       fi
       IFS=$'\t' read -r best plus minus orient flag <<< "$res"
 
       action=KEPT
-      check=NA
       if [ "$orient" = "-" ]; then
         action=REVERSE_COMPLEMENTED
         nlines=$(awk 'END { print NR }' "$f")
@@ -203,25 +210,28 @@ task OrientSequences {
           exit 1
         fi
         cat flipped.fa >> oriented.fa
-
-        if [ "~{validate}" = "true" ]; then
-          # re-align: should now be on the + strand
-          minimap2 -x ~{preset} -t ~{threads} "~{ref_index}" flipped.fa > check.paf
-          IFS=$'\t' read -r _b _p _m new_orient _f <<< "$(decide check.paf)"
-          if   [ "$new_orient" = "+" ]; then check=OK
-          elif [ "$new_orient" = "-" ]; then check=FAIL
-          else check=UNCONFIRMED
-          fi
-        fi
+        cat flipped.fa >> flipped_all.fa
       else
         cat "$f" >> oriented.fa
         # ensure a trailing newline
         if [ -n "$(tail -c 1 "$f")" ]; then printf '\n' >> oriented.fa; fi
       fi
 
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$name" "$len" "$best" "$plus" "$minus" "$orient" "$flag" "$action" "$check" >> orientation.tsv
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tNA\n' \
+        "$name" "$len" "$best" "$plus" "$minus" "$orient" "$flag" "$action" >> rows.tsv
     done
+
+    # re-align all flipped sequences once: they should now be on the + strand
+    : > checks.tsv
+    if [ "~{validate}" = "true" ] && [ -s flipped_all.fa ]; then
+      minimap2 -x ~{preset} -t ~{threads} "~{ref_index}" flipped_all.fa > check.paf
+      decide check.paf > checks.tsv
+    fi
+    awk -F'\t' -v OFS='\t' -v validate=~{validate} '
+      FILENAME == ARGV[1] { o[$1] = $5; next }
+      FNR == 1 { print; next }
+      $8 == "REVERSE_COMPLEMENTED" && validate == "true" { $9 = ($1 in o) ? (o[$1] == "+" ? "OK" : "FAIL") : "UNCONFIRMED" }
+      { print }' checks.tsv rows.tsv > orientation.tsv
 
     # output must have the same names, order and lengths as the input
     awk '/^>/ { if (name != "") print name "\t" len; name = substr($1, 2); len = 0; next }
