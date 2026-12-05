@@ -16,8 +16,6 @@ workflow HelloWorld {
   }
 
   output {
-    File greeting = SayHello.outHello
-    File goodbye  = SayGoodby.outGoodby
     File combined = Combine.combinedFile
   }
 }
