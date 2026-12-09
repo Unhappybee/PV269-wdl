@@ -1,11 +1,11 @@
 version 1.0
 
-## FAST version: the assembly is split into shards that are oriented in parallel,
-## then merged in the original order. shard_size_mb = 0 gives one sequence per shard.
+## FAST version: the assembly is split into a few balanced shards that are oriented in parallel,
+## then merged in the original order.
 
 workflow OrientAssemblyFast {
   meta {
-    description: "Orient every sequence of an assembly FASTA to a reference (fast: shards processed in parallel, merged in the original order)."
+    description: "Orient every sequence of an assembly FASTA to a reference (fast: a few balanced shards processed in parallel, merged in the original order)."
   }
 
   input {
@@ -16,7 +16,10 @@ workflow OrientAssemblyFast {
     String chrom_regex = "^chr([0-9]+|X|Y|M)$"
     Int min_primary_chroms = 22
 
-    Int shard_size_mb = 200
+    # Sequences are grouped (in file order) into at most max_shards shards of similar size.
+    # shard_size_mb > 0 overrides this with a fixed target size per shard.
+    Int max_shards = 6
+    Int shard_size_mb = 0
 
     String preset = "asm5"
     String minimap2_args = "-c"
@@ -46,6 +49,7 @@ workflow OrientAssemblyFast {
   call SplitIntoShards {
     input:
       assembly_fasta = assembly_fasta,
+      max_shards = max_shards,
       shard_size_mb = shard_size_mb,
       docker_image = docker_image
   }
@@ -71,6 +75,7 @@ workflow OrientAssemblyFast {
     input:
       fasta_parts = OrientSequences.oriented_fasta,
       table_parts = OrientSequences.orientation_table,
+      length_parts = OrientSequences.input_lengths,
       expected_lengths = SplitIntoShards.lengths,
       docker_image = docker_image
   }
@@ -82,14 +87,15 @@ workflow OrientAssemblyFast {
   }
 }
 
-## Group the sequences into shards of about shard_size_mb, in file order.
+## Group the sequences into shards, in file order. perl reads the (very long) sequence lines.
 task SplitIntoShards {
   input {
     File assembly_fasta
+    Int max_shards
     Int shard_size_mb
     String docker_image
   }
-  Int disk_gb = ceil(size(assembly_fasta, "GB") * 8) + 20
+  Int disk_gb = ceil(size(assembly_fasta, "GB") * 6) + 20
 
   command <<<
     set -euo pipefail
@@ -97,30 +103,68 @@ task SplitIntoShards {
     mkdir shards
 
     # name and length of every sequence
-    gzip -cdf "~{assembly_fasta}" | awk '
-      /^>/ { if (name != "") print name "\t" len; name = substr($1, 2); len = 0; next }
-      { len += length($0) }
-      END { if (name != "") print name "\t" len }' > lengths.tsv
+    FASTA_LENGTHS='
+    my ($name, $len);
+    while (my $line = <>) {
+      if ($line =~ /^>(\S*)/) { print "$name\t$len\n" if defined $name; $name = $1; $len = 0; next; }
+      $line =~ s/\r?\n\z//;
+      $len += length $line;
+    }
+    print "$name\t$len\n" if defined $name;
+    '
+    gzip -cdf "~{assembly_fasta}" | perl -e "$FASTA_LENGTHS" > lengths.tsv
     if [ ! -s lengths.tsv ]; then
       echo "ERROR: no sequences found in the input FASTA" >&2
       exit 1
     fi
 
-    # shard of each sequence
-    awk -F'\t' -v target=$(( ~{shard_size_mb} * 1000000 )) '
-      BEGIN { shard = 1; acc = 0 }
-      { if (acc > 0 && (target == 0 || acc + $2 > target)) { shard++; acc = 0 }
-        acc += $2
-        print shard }' lengths.tsv > shard_of.txt
+    # shard of each sequence: neighbours stay together (keeps the original order).
+    # Without a fixed size: the smallest target size that needs at most max_shards shards.
+    awk -F'\t' -v maxn=~{max_shards} -v fixed=$(( ~{shard_size_mb} * 1000000 )) '
+      function groups(t,   i, acc, n) {
+        n = 1; acc = 0
+        for (i = 1; i <= NR; i++) { if (acc > 0 && acc + len[i] > t) { n++; acc = 0 }; acc += len[i] }
+        return n
+      }
+      { len[NR] = $2; total += $2; if ($2 > longest) longest = $2 }
+      END {
+        target = fixed
+        if (target == 0) {
+          lo = longest; hi = total
+          while (lo < hi) { mid = int((lo + hi) / 2); if (groups(mid) <= maxn) hi = mid; else lo = mid + 1 }
+          target = lo
+        }
+        shard = 1; acc = 0
+        for (i = 1; i <= NR; i++) {
+          if (acc > 0 && acc + len[i] > target) { shard++; acc = 0 }
+          acc += len[i]; print shard
+        }
+      }' lengths.tsv > shard_of.txt
 
     # write the shards
-    gzip -cdf "~{assembly_fasta}" | awk '
-      BEGIN { while ((getline s < "shard_of.txt") > 0) sh[++total] = s }
-      /^>/ { i++
-             if (sh[i] != cur) { if (out != "") close(out); cur = sh[i]; out = sprintf("shards/shard_%05d.fa", cur) } }
-      out != "" { print > out }'
+    WRITE_SHARDS='
+    open(my $map, "<", "shard_of.txt") or die "shard_of.txt: $!";
+    my @shard = <$map>; chomp @shard; close $map;
+    my ($i, $cur, $out) = (0, 0, undef);
+    while (my $line = <STDIN>) {
+      if ($line =~ /^>/) {
+        die "more sequences than lengths.tsv" if $i >= @shard;
+        my $s = $shard[$i++];
+        if ($s != $cur) {
+          close $out if $out;
+          $cur = $s;
+          open($out, ">", sprintf("shards/shard_%05d.fa", $cur)) or die "cannot write shard: $!";
+        }
+      }
+      print $out $line if $out;
+    }
+    close $out if $out;
+    '
+    gzip -cdf "~{assembly_fasta}" | perl -e "$WRITE_SHARDS"
 
-    echo "$(wc -l < lengths.tsv) sequences -> $(sort -u shard_of.txt | wc -l) shards (target ~{shard_size_mb} Mb each; 0 = one sequence per shard)"
+    echo "$(wc -l < lengths.tsv) sequences -> $(sort -u shard_of.txt | wc -l) shards:"
+    paste lengths.tsv shard_of.txt | awk -F'\t' '{ n[$3]++; b[$3] += $2 }
+      END { for (s in n) printf "  shard %d: %d sequences, %.0f Mb\n", s, n[s], b[s] / 1e6 }' | sort -k2,2n
   >>>
 
   output {
@@ -136,11 +180,13 @@ task SplitIntoShards {
   }
 }
 
-## Join the shard results in the original order.
+## Join the shard results in the original order. Every shard has already checked that its output
+## has the same names, order and lengths as its input, so here only the shard lists are compared.
 task MergeShards {
   input {
     Array[File] fasta_parts
     Array[File] table_parts
+    Array[File] length_parts
     File expected_lengths
     String docker_image
   }
@@ -159,12 +205,17 @@ task MergeShards {
       fi
     done
 
-    # output must have the same names, order and lengths as the input
-    awk '/^>/ { if (name != "") print name "\t" len; name = substr($1, 2); len = 0; next }
-         { len += length($0) }
-         END { if (name != "") print name "\t" len }' oriented.fa > output_lengths.tsv
-    if ! cmp -s "~{expected_lengths}" output_lengths.tsv; then
-      echo "ERROR: merged output differs from the input assembly (names, order or lengths)" >&2
+    # the shards together must contain exactly the input sequences, in the input order
+    cat ~{sep=" " length_parts} > merged_input_lengths.tsv
+    if ! cmp -s "~{expected_lengths}" merged_input_lengths.tsv; then
+      echo "ERROR: the shards do not add up to the input assembly (names, order or lengths)" >&2
+      exit 1
+    fi
+    n_expected=$(wc -l < "~{expected_lengths}")
+    n_records=$(grep -c '^>' oriented.fa || true)
+    n_rows=$(( $(wc -l < orientation.tsv) - 1 ))
+    if [ "$n_records" -ne "$n_expected" ] || [ "$n_rows" -ne "$n_expected" ]; then
+      echo "ERROR: expected $n_expected sequences, found $n_records in the FASTA and $n_rows in the table" >&2
       exit 1
     fi
 
@@ -189,7 +240,7 @@ task MergeShards {
   }
 }
 
-# Shared tasks (identical in orient_slow.wdl and orient_fast.wdl)
+# PrepareReference is identical in orient_slow.wdl and orient_fast.wdl
 
 ## Keep the reference sequences matching chrom_regex and build the minimap2 index once.
 task PrepareReference {
@@ -241,7 +292,8 @@ task PrepareReference {
 }
 
 ## Per sequence: decide, reverse-complement if the minus strand wins, check, write.
-## All sequences are aligned in one minimap2 call, so the index is loaded once.
+## All sequences of the shard are aligned in one minimap2 call, so the index is loaded once.
+## (Same logic as the task in orient_slow.wdl; here perl replaces mawk on the long sequence lines.)
 task OrientSequences {
   input {
     File fasta
@@ -256,19 +308,47 @@ task OrientSequences {
     Int threads
     Int mem_gb
   }
-  Int disk_gb = ceil(size(fasta, "GB") * 8) + ceil(size(ref_index, "GB") * 2) + 30
+  Int disk_gb = ceil(size(ref_index, "GB")) + ceil(size(fasta, "GB") * 4) + 20
 
   command <<<
     set -euo pipefail
     export LC_ALL=C
+    log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 
-    # one file per sequence
+    # one file per sequence, plus: seqinfo.tsv = number, length, width of the first line, lines, name
+    log "splitting the shard into one file per sequence"
     mkdir seqs
-    gzip -cdf "~{fasta}" | awk '
-      /^>/ { if (out != "") close(out); out = sprintf("seqs/%08d.fa", ++n) }
-      out != "" { print > out }
+    SPLIT_SEQUENCES='
+    open(my $info, ">", "seqinfo.tsv") or die;
+    open(my $lens, ">", "input_lengths.tsv") or die;
+    my ($n, $out, $name, $len, $width, $lines) = (0);
+    sub finish {
+      return unless $out;
+      close $out; $out = undef;
+      print $info "$n\t$len\t$width\t$lines\t$name\n";
+      print $lens "$name\t$len\n";
+    }
+    while (my $line = <STDIN>) {
+      if ($line =~ /^>(\S*)/) {
+        finish();
+        $n++; ($name, $len, $width, $lines) = ($1, 0, 0, 1);
+        open($out, ">", sprintf("seqs/%08d.fa", $n)) or die "cannot write: $!";
+        print $out $line;
+        next;
+      }
+      next unless $out;
+      print $out $line;
+      my $l = length $line;
+      $l-- if $l && substr($line, $l - 1, 1) eq "\n";
+      $l-- if $l && substr($line, $l - 1, 1) eq "\r";
+      $lines++;
+      $width = $l if $lines == 2;
+      $len += $l;
+    }
+    finish();
     '
-    if ! compgen -G "seqs/*.fa" > /dev/null; then
+    gzip -cdf "~{fasta}" | perl -e "$SPLIT_SEQUENCES"
+    if [ ! -s seqinfo.tsv ]; then
       echo "ERROR: no sequences found in the input FASTA" >&2
       exit 1
     fi
@@ -291,8 +371,10 @@ task OrientSequences {
         }' "$1"
     }
 
-    # align everything in one call (index loaded once; threads work on different sequences)
-    gzip -cdf "~{fasta}" | minimap2 -x ~{preset} -t ~{threads} ~{minimap2_args} "~{ref_index}" - > all.paf
+    # align everything in one call (index loaded once; big batch so all threads have work)
+    log "aligning all sequences (minimap2, ~{threads} threads)"
+    gzip -cdf "~{fasta}" | minimap2 -x ~{preset} -t ~{threads} -K 2G ~{minimap2_args} "~{ref_index}" - > all.paf
+    log "deciding the orientation"
     decide all.paf > decisions.tsv
 
     FROM='ACGTRYKMBDHVacgtrykmbdhv'
@@ -301,13 +383,11 @@ task OrientSequences {
     printf 'seq\tlength\tbest_ref\tplus_matches\tminus_matches\torientation\tflag\taction\tcheck\n' > rows.tsv
     : > oriented.fa
     : > flipped_all.fa
-    : > input_lengths.tsv
 
     # one sequence after another
-    for f in seqs/*.fa; do
-      name=$(head -n 1 "$f" | awk '{ print substr($1, 2) }')
-      len=$(awk 'NR > 1 { n += length($0) } END { print n + 0 }' "$f")
-      printf '%s\t%s\n' "$name" "$len" >> input_lengths.tsv
+    log "writing the oriented sequences"
+    while IFS=$'\t' read -r idx len width nlines name <&3; do
+      f=$(printf 'seqs/%08d.fa' "$idx")
 
       if [ "$len" -lt ~{min_block} ]; then
         res=$(printf '.\t0\t0\t.\ttoo_short')       # too short to align
@@ -320,8 +400,6 @@ task OrientSequences {
       action=KEPT
       if [ "$orient" = "-" ]; then
         action=REVERSE_COMPLEMENTED
-        nlines=$(awk 'END { print NR }' "$f")
-        width=$(awk 'NR == 2 { print length($0); exit }' "$f")
         {
           head -n 1 "$f"
           if [ "$nlines" -le 2 ]; then
@@ -331,7 +409,7 @@ task OrientSequences {
           fi
           printf '\n'
         } > flipped.fa
-        out_len=$(awk 'NR > 1 { n += length($0) } END { print n + 0 }' flipped.fa)
+        out_len=$(tail -n +2 flipped.fa | tr -d '\r\n' | wc -c)
         if [ "$out_len" -ne "$len" ]; then
           echo "ERROR: length of $name changed while flipping ($len -> $out_len)" >&2
           exit 1
@@ -346,11 +424,12 @@ task OrientSequences {
 
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tNA\n' \
         "$name" "$len" "$best" "$plus" "$minus" "$orient" "$flag" "$action" >> rows.tsv
-    done
+    done 3< seqinfo.tsv
 
     # re-align all flipped sequences once: they should now be on the + strand
     : > checks.tsv
     if [ "~{validate}" = "true" ] && [ -s flipped_all.fa ]; then
+      log "re-aligning the flipped sequences"
       minimap2 -x ~{preset} -t ~{threads} "~{ref_index}" flipped_all.fa > check.paf
       decide check.paf > checks.tsv
     fi
@@ -361,9 +440,17 @@ task OrientSequences {
       { print }' checks.tsv rows.tsv > orientation.tsv
 
     # output must have the same names, order and lengths as the input
-    awk '/^>/ { if (name != "") print name "\t" len; name = substr($1, 2); len = 0; next }
-         { len += length($0) }
-         END { if (name != "") print name "\t" len }' oriented.fa > output_lengths.tsv
+    log "checking the output"
+    FASTA_LENGTHS='
+    my ($name, $len);
+    while (my $line = <>) {
+      if ($line =~ /^>(\S*)/) { print "$name\t$len\n" if defined $name; $name = $1; $len = 0; next; }
+      $line =~ s/\r?\n\z//;
+      $len += length $line;
+    }
+    print "$name\t$len\n" if defined $name;
+    '
+    perl -e "$FASTA_LENGTHS" oriented.fa > output_lengths.tsv
     if ! cmp -s input_lengths.tsv output_lengths.tsv; then
       echo "ERROR: output sequences differ from input (names, order or lengths)" >&2
       exit 1
@@ -375,6 +462,7 @@ task OrientSequences {
             for (k in a) printf "  action %s: %d\n", k, a[k]
             for (k in c) printf "  check %s: %d\n", k, c[k]
             for (k in f) printf "  flag %s: %d\n", k, f[k] }' orientation.tsv
+    log "done"
   >>>
 
   output {
